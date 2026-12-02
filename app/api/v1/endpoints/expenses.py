@@ -8,7 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.auth import ensure_session_actor, get_current_user
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models.audit_log import AuditActorType, AuditLog
@@ -34,6 +34,11 @@ from app.schemas.expense import (
     ExpenseUpdate,
 )
 from app.services.authorization_areas import user_can_authorize_expense_area
+from app.services.authorization_workflow import (
+    change_authorization_stage,
+    finish_authorization_if_ready,
+    lock_request_for_authorization,
+)
 from app.services.expense_authorization_rules import (
     category_requires_manual_authorization_area,
     resolve_expense_authorization,
@@ -263,16 +268,17 @@ def get_expense(expense_id: UUID, db: Annotated[Session, Depends(get_db)]) -> Ex
 def authorize_expense(
     expense_id: UUID,
     authorization_in: ExpenseAuthorization,
+    current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> Expense:
     expense = _get_expense_or_404(expense_id, db)
-    actor = _get_actor_or_404(authorization_in.actor_user_id, db)
+    actor = ensure_session_actor(current_user, authorization_in.actor_user_id)
     return _authorize_expense_with_actor(
         expense,
         actor=actor,
         note=authorization_in.note,
-        require_store_assignment=False,
+        require_store_assignment=True,
         db=db,
         settings=settings,
     )
@@ -301,17 +307,18 @@ def authorize_expense_as_current_user(
 def reject_expense_authorization(
     expense_id: UUID,
     rejection_in: ExpenseRejection,
+    current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> Expense:
     expense = _get_expense_or_404(expense_id, db)
-    actor = _get_actor_or_404(rejection_in.actor_user_id, db)
+    actor = ensure_session_actor(current_user, rejection_in.actor_user_id)
     return _reject_expense_with_actor(
         expense,
         actor=actor,
         reason=rejection_in.reason,
         adjust_reported_total=rejection_in.adjust_reported_total,
-        require_store_assignment=False,
+        require_store_assignment=True,
         db=db,
         settings=settings,
     )
@@ -421,17 +428,18 @@ def review_update_expense_as_current_user(
 def remove_expense_from_review(
     expense_id: UUID,
     removal_in: ExpenseRemoval,
+    current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> Expense:
     expense = _get_expense_or_404(expense_id, db)
-    actor = _get_actor_or_404(removal_in.actor_user_id, db)
+    actor = ensure_session_actor(current_user, removal_in.actor_user_id)
     return _remove_expense_with_actor(
         expense,
         actor=actor,
         reason=removal_in.reason,
         adjust_reported_total=removal_in.adjust_reported_total,
-        require_store_assignment=False,
+        require_store_assignment=True,
         db=db,
         settings=settings,
     )
@@ -513,7 +521,19 @@ def _authorize_expense_with_actor(
     db: Session,
     settings: Settings,
 ) -> Expense:
-    reimbursement_request = _attached_request_or_conflict(expense)
+    reimbursement_request = _lock_expense_authorization_request(expense, db)
+    _ensure_actor_can(actor, {UserRole.authorizer, UserRole.admin})
+    _ensure_store_assignment_if_required(
+        db, actor, reimbursement_request, require_store_assignment, expense=expense,
+    )
+    _ensure_authorization_area_allowed(db, actor, expense)
+    _ensure_expense_not_excluded(expense)
+    if expense.authorized_at is not None:
+        return expense
+    if reimbursement_request.status == ReimbursementRequestStatus.submitted:
+        change_authorization_stage(
+            db, reimbursement_request, actor, ReimbursementRequestStatus.authorization_review,
+        )
     if reimbursement_request.status != ReimbursementRequestStatus.authorization_review:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -522,17 +542,6 @@ def _authorize_expense_with_actor(
                 "message": "Expenses can only be authorized during authorization review.",
             },
         )
-    _ensure_actor_can(actor, {UserRole.authorizer, UserRole.admin})
-    _ensure_store_assignment_if_required(
-        db,
-        actor,
-        reimbursement_request,
-        require_store_assignment,
-        expense=expense,
-    )
-    _ensure_authorization_area_allowed(db, actor, expense)
-    _ensure_expense_not_excluded(expense)
-
     expense.requires_authorization = True
     expense.authorized_at = datetime.now(UTC)
     expense.authorized_by_user_id = actor.id
@@ -560,6 +569,7 @@ def _authorize_expense_with_actor(
             actor_user_id=actor.id,
             actor_type=AuditActorType.user,
             action="expense_authorized",
+            created_at=datetime.now(UTC),
             message=note,
             event_payload={
                 "actor_role": actor.role.value,
@@ -567,6 +577,7 @@ def _authorize_expense_with_actor(
             },
         )
     )
+    finish_authorization_if_ready(db, reimbursement_request, actor)
     db.commit()
     db.refresh(expense)
     return expense
@@ -582,7 +593,19 @@ def _reject_expense_with_actor(
     db: Session,
     settings: Settings,
 ) -> Expense:
-    reimbursement_request = _attached_request_or_conflict(expense)
+    reimbursement_request = _lock_expense_authorization_request(expense, db)
+    _ensure_actor_can(actor, {UserRole.authorizer, UserRole.admin})
+    _ensure_store_assignment_if_required(
+        db, actor, reimbursement_request, require_store_assignment, expense=expense,
+    )
+    _ensure_authorization_area_allowed(db, actor, expense)
+    if expense.status == ExpenseStatus.rejected:
+        return expense
+    _ensure_expense_not_excluded(expense)
+    if reimbursement_request.status == ReimbursementRequestStatus.submitted:
+        change_authorization_stage(
+            db, reimbursement_request, actor, ReimbursementRequestStatus.authorization_review,
+        )
     if reimbursement_request.status != ReimbursementRequestStatus.authorization_review:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -591,16 +614,6 @@ def _reject_expense_with_actor(
                 "message": "Expenses can only be rejected during authorization review.",
             },
         )
-    _ensure_actor_can(actor, {UserRole.authorizer, UserRole.admin})
-    _ensure_store_assignment_if_required(
-        db,
-        actor,
-        reimbursement_request,
-        require_store_assignment,
-        expense=expense,
-    )
-    _ensure_authorization_area_allowed(db, actor, expense)
-    _ensure_expense_not_excluded(expense)
     if expense.authorized_at is not None or expense.status == ExpenseStatus.approved:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -639,6 +652,7 @@ def _reject_expense_with_actor(
             actor_user_id=actor.id,
             actor_type=AuditActorType.user,
             action="expense_authorization_rejected",
+            created_at=datetime.now(UTC),
             message=reason,
             event_payload={
                 "actor_role": actor.role.value,
@@ -654,6 +668,7 @@ def _reject_expense_with_actor(
         authenticated=require_store_assignment,
         db=db,
     )
+    finish_authorization_if_ready(db, reimbursement_request, actor)
     db.commit()
     db.refresh(expense)
     return expense
@@ -976,9 +991,11 @@ def _remove_expense_with_actor(
     db: Session,
     settings: Settings,
 ) -> Expense:
-    reimbursement_request = _attached_request_or_conflict(expense)
+    reimbursement_request = _lock_expense_authorization_request(expense, db)
     _ensure_actor_can(actor, REMOVAL_ROLES_BY_STATUS.get(reimbursement_request.status, set()))
-    _ensure_store_assignment_if_required(db, actor, reimbursement_request, require_store_assignment)
+    _ensure_store_assignment_if_required(
+        db, actor, reimbursement_request, require_store_assignment, expense=expense,
+    )
     _ensure_expense_not_excluded(expense)
     if (
         reimbursement_request.status == ReimbursementRequestStatus.authorization_review
@@ -1051,6 +1068,7 @@ def _remove_expense_with_actor(
         authenticated=require_store_assignment,
         db=db,
     )
+    finish_authorization_if_ready(db, reimbursement_request, actor)
     db.commit()
     db.refresh(expense)
     return expense
@@ -1244,6 +1262,15 @@ def _get_expense_or_404(expense_id: UUID, db: Session) -> Expense:
     if expense is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Expense not found")
     return expense
+
+
+def _lock_expense_authorization_request(expense: Expense, db: Session) -> ReimbursementRequest:
+    request_id = expense.reimbursement_request_id
+    if request_id is not None:
+        request = lock_request_for_authorization(db, request_id)
+        if request is not None:
+            return request
+    return _attached_request_or_conflict(expense)
 
 
 def _attached_request_or_conflict(expense: Expense) -> ReimbursementRequest:

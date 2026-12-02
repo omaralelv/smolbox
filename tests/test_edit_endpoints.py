@@ -1,4 +1,4 @@
-from conftest import authenticated_audit_headers, create_expense
+from conftest import actor_headers, authenticated_audit_headers, create_expense
 from fastapi.testclient import TestClient
 
 
@@ -161,6 +161,7 @@ def test_rejects_edit_after_submission(client: TestClient, base_records: dict[st
 
     submitted = client.post(
         f"/api/v1/reimbursement-requests/{base_records['request_id']}/transition",
+        headers=actor_headers(client, user.json()['id']),
         json={
             "target_status": "submitted",
             "actor_user_id": user.json()["id"],
@@ -214,6 +215,7 @@ def test_rejects_edit_after_submission(client: TestClient, base_records: dict[st
 
     authorization_review = client.post(
         f"/api/v1/reimbursement-requests/{base_records['request_id']}/transition",
+        headers=actor_headers(client, authorizer.json()['id']),
         json={
             "target_status": "authorization_review",
             "actor_user_id": authorizer.json()["id"],
@@ -224,6 +226,7 @@ def test_rejects_edit_after_submission(client: TestClient, base_records: dict[st
 
     correction = client.post(
         f"/api/v1/reimbursement-requests/{base_records['request_id']}/transition",
+        headers=actor_headers(client, authorizer.json()['id']),
         json={
             "target_status": "correction_required",
             "actor_user_id": authorizer.json()["id"],
@@ -280,6 +283,7 @@ def test_accounting_review_can_edit_category_and_tax_rate(
 
     submitted = client.post(
         f"/api/v1/reimbursement-requests/{base_records['request_id']}/transition",
+        headers=actor_headers(client, store_user.json()['id']),
         json={
             "target_status": "submitted",
             "actor_user_id": store_user.json()["id"],
@@ -289,6 +293,7 @@ def test_accounting_review_can_edit_category_and_tax_rate(
     assert submitted.status_code == 200, submitted.text
     accounting_review = client.post(
         f"/api/v1/reimbursement-requests/{base_records['request_id']}/transition",
+        headers=actor_headers(client, accountant.json()['id']),
         json={
             "target_status": "under_accounting_review",
             "actor_user_id": accountant.json()["id"],

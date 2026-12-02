@@ -1,10 +1,11 @@
 import { useEffect, useState, useMemo, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { RefreshCw } from 'lucide-react';
 
 import Drawer from '../../components/shared/Drawer';
+import Pagination from '../../components/shared/Pagination';
 import { VISIBILIDAD } from '../../components/shared/roles';
 import { combinarHistorialObservaciones, historialDesdeEventos, historialParaGasto, mensajeErrorHistorial, observacionInicialDesdeGasto, puedeAgregarObservacion } from '../../lib/observationHistory';
-import { permiteAvanceAutorizacionAlCargar } from '../../lib/requestReview';
 
 import {
     addExpenseObservation,
@@ -13,7 +14,6 @@ import {
     currentToken,
     executeRequestAction,
     getFrontendBandeja,
-    getFrontendSolicitud,
     getRequestObservationEvents,
     rejectAuthorizationExpense,
 } from '../../lib/api';
@@ -56,6 +56,9 @@ function AutorizacionBandeja( { currentRole } ) {
     // 1. ESTADO PARA EL FILTRO DE TIENDA
     const [filtroTienda, setFiltroTienda] = useState('todas');
     const [filtroSolicitud, setFiltroSolicitud] = useState('todas');
+    const [pagina, setPagina] = useState(1);
+    const [errorCarga, setErrorCarga] = useState('');
+    const guardandoDecisionRef = useRef(false);
 
     const solicitudInicialBackendId = location.state?.solicitudBackendId || null;
     const [gastos, setGastos] = useState(() => gastosDesdeState(location.state));
@@ -86,16 +89,16 @@ function AutorizacionBandeja( { currentRole } ) {
     const gastosDesglosados = gastos;
 
     const cargarGastosAutorizacion = async () => {
-        const solicitudes = solicitudInicialBackendId
-            ? [await getFrontendSolicitud(solicitudInicialBackendId)]
-            : await getFrontendBandeja();
-        const solicitudesActualizadas = await avanzarSolicitudesConAutorizacionCompleta(solicitudes, rol);
-
-        const nuevosGastos = solicitudesActualizadas.flatMap(gastosAutorizacionDesdeSolicitud);
+        const solicitudes = await getFrontendBandeja();
+        const visibles = solicitudInicialBackendId
+            ? solicitudes.filter((item) => idsIguales(item.backendId || item.backend_id, solicitudInicialBackendId))
+            : solicitudes;
+        const nuevosGastos = visibles.flatMap(gastosAutorizacionDesdeSolicitud);
         setGastos(nuevosGastos);
+        setErrorCarga('');
         setGastoSeleccionado((actual) => {
             if (!actual) return actual;
-            return nuevosGastos.find((gasto) => idsIguales(gastoHistorialId(gasto), gastoHistorialId(actual))) || actual;
+            return nuevosGastos.find((gasto) => idsIguales(gastoHistorialId(gasto), gastoHistorialId(actual))) || null;
         });
     };
 
@@ -119,11 +122,7 @@ function AutorizacionBandeja( { currentRole } ) {
         ).sort();
     }, [gastos, filtroTienda]);
 
-    useEffect(() => {
-        if (filtroSolicitud !== 'todas' && !solicitudesDisponibles.includes(filtroSolicitud)) {
-            setFiltroSolicitud('todas');
-        }
-    }, [filtroTienda, solicitudesDisponibles, filtroSolicitud]);
+    const filtroSolicitudVigente = solicitudesDisponibles.includes(filtroSolicitud) ? filtroSolicitud : 'todas';
 
 
     //const gastosFiltrados = filtroTienda === 'todas'
@@ -132,10 +131,12 @@ function AutorizacionBandeja( { currentRole } ) {
     const gastosFiltrados = useMemo(() => {
         return gastos.filter((gasto) => {
             const coincideTienda = filtroTienda === 'todas' || obtenerTienda(gasto) === filtroTienda;
-            const coincideSolicitud = filtroSolicitud === 'todas' || obtenerSolicitud(gasto) === filtroSolicitud;
+            const coincideSolicitud = filtroSolicitudVigente === 'todas' || obtenerSolicitud(gasto) === filtroSolicitudVigente;
             return coincideTienda && coincideSolicitud;
         });
-    }, [gastos, filtroTienda, filtroSolicitud]);
+    }, [gastos, filtroTienda, filtroSolicitudVigente]);
+    const paginaActual = Math.min(pagina, Math.max(1, Math.ceil(gastosFiltrados.length / 50)));
+    const gastosPagina = gastosFiltrados.slice((paginaActual - 1) * 50, paginaActual * 50);
 
 
 
@@ -152,13 +153,12 @@ function AutorizacionBandeja( { currentRole } ) {
 
         const cargar = async () => {
             try {
-                const solicitudes = solicitudInicialBackendId
-                    ? [await getFrontendSolicitud(solicitudInicialBackendId)]
-                    : await getFrontendBandeja();
-                const solicitudesActualizadas = await avanzarSolicitudesConAutorizacionCompleta(solicitudes, rol);
-
+                const solicitudes = await getFrontendBandeja();
+                const visibles = solicitudInicialBackendId
+                    ? solicitudes.filter((item) => idsIguales(item.backendId || item.backend_id, solicitudInicialBackendId))
+                    : solicitudes;
                 if (!activo) return;
-                setGastos(solicitudesActualizadas.flatMap(gastosAutorizacionDesdeSolicitud));
+                setGastos(visibles.flatMap(gastosAutorizacionDesdeSolicitud));
             } catch (error) {
                 if (activo) alert(apiErrorMessage(error));
             }
@@ -193,20 +193,47 @@ function AutorizacionBandeja( { currentRole } ) {
         }
 
         try {
-            await asegurarSolicitudEnRevisionAutorizacion(requestId);
-
             if (nuevoEstado === 'Autorizada') {
                 await authorizeExpense(expenseId, decision.note);
             } else {
                 await rejectAuthorizationExpense(expenseId, decision.reason);
             }
 
-            await avanzarSolicitudSiAutorizacionCompleta(requestId);
-            await cargarGastosAutorizacion();
-            return true;
         } catch (error) {
             alert(apiErrorMessage(error));
             return false;
+        }
+        setGastos((actuales) => actuales.map((item) => (
+            idsIguales(gastoHistorialId(item), expenseId) ? { ...item, estado: nuevoEstado } : item
+        )));
+        setDocumentoActivo(null);
+        setObservacionesAbiertas(false);
+        setGastoSeleccionado(null);
+        try {
+            await cargarGastosAutorizacion();
+        } catch {
+            setErrorCarga('La decisi\u00f3n se guard\u00f3. No se pudo actualizar la bandeja.');
+        }
+        return true;
+    };
+
+    const completarAutorizacion = async (gasto) => {
+        if (guardandoDecisionRef.current) return;
+        guardandoDecisionRef.current = true;
+        setGuardandoDecision(true);
+        try {
+            await executeRequestAction(gasto.solicitudBackendId, 'approve_authorization');
+            setGastos((actuales) => actuales.filter((item) => item.solicitudBackendId !== gasto.solicitudBackendId));
+            setDocumentoActivo(null);
+            setObservacionesAbiertas(false);
+            setGastoSeleccionado(null);
+            try { await cargarGastosAutorizacion(); }
+            catch { setErrorCarga('La autorizaci\u00f3n se complet\u00f3. No se pudo actualizar la bandeja.'); }
+        } catch (error) {
+            alert(apiErrorMessage(error));
+        } finally {
+            guardandoDecisionRef.current = false;
+            setGuardandoDecision(false);
         }
     };
 
@@ -232,7 +259,7 @@ function AutorizacionBandeja( { currentRole } ) {
     };
 
     const confirmarDecisionAutorizacion = async () => {
-        if (!confirmacionAutorizacion) return;
+        if (!confirmacionAutorizacion || guardandoDecisionRef.current) return;
 
         const { gasto, nuevoEstado } = confirmacionAutorizacion;
         const decision = decisionDesdeConfirmacion(nuevoEstado, justificacionRechazo);
@@ -242,8 +269,10 @@ function AutorizacionBandeja( { currentRole } ) {
             return;
         }
 
+        guardandoDecisionRef.current = true;
         setGuardandoDecision(true);
         const actualizado = await handleCambiarEstado(gasto, nuevoEstado, decision);
+        guardandoDecisionRef.current = false;
         setGuardandoDecision(false);
 
         if (actualizado) {
@@ -416,6 +445,7 @@ function AutorizacionBandeja( { currentRole } ) {
                         <select
                             value={filtroTienda}
                             onChange={(event) => {
+                                setPagina(1);
                                 setFiltroTienda(event.target.value);
                                 setFiltroSolicitud('todas'); // Reset al cambiar la tienda
                             }}
@@ -433,8 +463,8 @@ function AutorizacionBandeja( { currentRole } ) {
                     <label style={styles.filterLabel}>
                         Solicitud
                         <select
-                            value={filtroSolicitud}
-                            onChange={(event) => setFiltroSolicitud(event.target.value)}
+                            value={filtroSolicitudVigente}
+                            onChange={(event) => { setPagina(1); setFiltroSolicitud(event.target.value); }}
                             style={styles.filterSelect}
                         >
                             <option value="todas">Todas</option>
@@ -447,9 +477,20 @@ function AutorizacionBandeja( { currentRole } ) {
                     </label>
                 </div>
 
+                {errorCarga && (
+                    <div role="alert" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0', flexWrap: 'wrap' }}>
+                        <span>{errorCarga}</span>
+                        <button type="button" title="Actualizar bandeja" aria-label="Actualizar bandeja" style={styles.iconBtn} onClick={() => cargarGastosAutorizacion().catch(() => setErrorCarga('No se pudo actualizar la bandeja.'))}>
+                            <RefreshCw size={18} />
+                        </button>
+                    </div>
+                )}
+
 
                 {/* ENCABEZADOS DE LA TABLA */}
-                <div style={styles.tableHeader}>
+                <div style={{ overflowX: 'auto', maxWidth: '100%' }} data-authorization-table>
+                <div style={{ minWidth: gastosFiltrados.length ? 1000 : undefined }}>
+                <div style={{ ...styles.tableHeader, display: gastosFiltrados.length ? 'flex' : 'none' }}>
                     <span style={{ flex: 1.5 }}></span>
 
                     {/* OCULTAR ENCABEZADO DE TIENDA SI AMBOS PANELES ESTÁN ABIERTOS */}
@@ -471,7 +512,7 @@ function AutorizacionBandeja( { currentRole } ) {
                             No hay gastos que coincidan con los filtros seleccionados.
                         </div>
                     ) : (
-                    gastosFiltrados.map((gasto) => {
+                    gastosPagina.map((gasto, index) => {
                         const motivoBloqueo = motivoBloqueoDecisionAutorizacion(gasto);
                         const montoGasto = gasto.monto ?? gasto.totalAmount ?? gasto.amount ?? 0;
 
@@ -521,6 +562,11 @@ function AutorizacionBandeja( { currentRole } ) {
 
                             {/* ACCIONES / BOTONES DE CAMBIO DE ESTATUS Y HERRAMIENTAS */}
                             <div style={styles.actionsContainer}>
+                                {gasto.puedeCompletarAutorizacion && index === gastosPagina.findIndex((item) => item.solicitudBackendId === gasto.solicitudBackendId) && (
+                                    <button type="button" disabled={guardandoDecision} style={styles.btnAutorizar} onClick={() => completarAutorizacion(gasto)}>
+                                        {'Completar autorizaci\u00f3n'}
+                                    </button>
+                                )}
                                 {gasto.estado === 'Pendiente' && !motivoBloqueo ? (
                                     <>
                                         <button
@@ -540,7 +586,7 @@ function AutorizacionBandeja( { currentRole } ) {
                                         <span style={styles.actionBlockedText} title={motivoBloqueo}>
                                             {ocultarTienda ? 'Sin acciones' : 'No disponible'}
                                         </span>
-                                ) : (
+                                ) : gasto.puedeCompletarAutorizacion ? null : (
                                         <div style={{ minWidth: ocultarTienda ? '70px' : '220px' }}></div>
                                     )}
 
@@ -558,6 +604,9 @@ function AutorizacionBandeja( { currentRole } ) {
                         })
                     )}
                 </div>
+                </div>
+                </div>
+                <Pagination page={paginaActual} total={gastosFiltrados.length} onPageChange={setPagina} />
             </div>
 
             {/* PANEL DERECHO (DRAWER INTEGRADOR) */}
@@ -660,6 +709,7 @@ const styles = {
 
     container: {
         flex: 1,
+        minWidth: 0,
         maxWidth: '1330px',
         margin: '0 auto',
         padding: '20px',
@@ -670,6 +720,7 @@ const styles = {
 
     filtersRow: {
         display: 'flex',
+        flexWrap: 'wrap',
         justifyContent: 'flex-end',
         alignItems: 'center',
         gap: '16px',
@@ -917,6 +968,8 @@ function gastosAutorizacionDesdeSolicitud(solicitud) {
             backendId: gasto.backendId || gasto.backend_id || gasto.id,
             solicitudBackendId,
             solicitudStatus,
+            puedeCompletarAutorizacion: solicitud?.readyForAuthorizationApproval === true
+                && solicitud?.availableActions?.includes('approve_authorization'),
             solicitudFolio: solicitud?.folio || solicitud?.id,
             tienda: gasto.tienda || solicitud?.tienda || '',
             tipo: gasto.tipo || gasto.type || 'Gasto General',
@@ -987,68 +1040,6 @@ function decisionDesdeConfirmacion(nuevoEstado, justificacionRechazo) {
     if (!cleanReason) return null;
 
     return { reason: cleanReason };
-}
-
-async function asegurarSolicitudEnRevisionAutorizacion(requestId) {
-    let solicitud = await getFrontendSolicitud(requestId);
-    const status = solicitud?.backendStatus || solicitud?.backend_status;
-
-    if (status === 'submitted' && solicitud?.availableActions?.includes('start_authorization_review')) {
-        await executeRequestAction(requestId, 'start_authorization_review');
-        solicitud = await getFrontendSolicitud(requestId);
-    }
-
-    return solicitud;
-}
-
-async function avanzarSolicitudSiAutorizacionCompleta(requestId) {
-    const solicitud = await getFrontendSolicitud(requestId);
-    const tienePendientes = solicitudTienePendientesAutorizacion(solicitud);
-
-    if (!tienePendientes && solicitud?.availableActions?.includes('approve_authorization')) {
-        await executeRequestAction(requestId, 'approve_authorization');
-    }
-}
-
-async function avanzarSolicitudesConAutorizacionCompleta(solicitudes, currentRole) {
-    if (!permiteAvanceAutorizacionAlCargar(currentRole)) return solicitudes || [];
-    return Promise.all((solicitudes || []).map(async (solicitud) => {
-        const requestId = solicitud?.backendId || solicitud?.backend_id;
-        const status = solicitud?.backendStatus || solicitud?.backend_status;
-
-        if (
-            requestId
-            && status === 'authorization_review'
-            && solicitud?.availableActions?.includes('approve_authorization')
-            && !solicitudTienePendientesAutorizacion(solicitud)
-        ) {
-            await executeRequestAction(requestId, 'approve_authorization');
-            return getFrontendSolicitud(requestId);
-        }
-
-        return solicitud;
-    }));
-}
-
-function solicitudTienePendientesAutorizacion(solicitud) {
-    if (!solicitud) return true;
-
-    const pendientesConteo = solicitud.authorizationPendingCount
-        ?? solicitud.authorization_pending_count;
-    const pendientesBackend = solicitud.pendingAuthorizationExpenseIds
-        || solicitud.pending_authorization_expense_ids;
-    const listoBackend = solicitud.readyForAuthorizationApproval
-        ?? solicitud.ready_for_authorization_approval;
-
-    if (Number.isFinite(Number(pendientesConteo))) {
-        return Number(pendientesConteo) > 0 || listoBackend !== true;
-    }
-
-    if (Array.isArray(pendientesBackend)) {
-        return pendientesBackend.length > 0 || listoBackend !== true;
-    }
-
-    return true;
 }
 
 

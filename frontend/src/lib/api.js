@@ -7,6 +7,7 @@ import {
     refreshCognitoSession,
 } from './cognito';
 import { createObservationSender } from './observationSubmission.js';
+import { loadWorkQueuePages } from './workQueuePagination.js';
 
 const API_BASE_URL = (
     import.meta.env.DEV
@@ -197,7 +198,9 @@ export async function getAppHealth() {
 }
 
 export async function getFrontendBandeja() {
-    return request('/frontend/bandeja/me');
+    return loadWorkQueuePages((offset, limit) => request(
+        offset ? `/frontend/bandeja/me?limit=${limit}&offset=${offset}` : '/frontend/bandeja/me'
+    ));
 }
 
 export async function getFrontendHistorico() {

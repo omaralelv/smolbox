@@ -169,7 +169,10 @@ try {
         } else {
             await authorization.page.goto(`${baseURL}/autorizacion`);
             await authorization.page.waitForLoadState('networkidle');
-            assert.ok(authorization.transitions.length >= 1, 'supervisor completion stays unchanged');
+            assert.deepEqual(authorization.transitions, [], 'opening authorization is not a decision');
+            await authorization.page.getByRole('button', { name: 'Completar autorizaci\u00f3n', exact: true }).click();
+            await authorization.page.getByText('No hay gastos que coincidan con los filtros seleccionados.', { exact: true }).waitFor();
+            assert.equal(authorization.transitions.length, 1, 'an existing ready request can be completed explicitly');
             assert.equal(authorization.stage(), 'authorized');
             assert.deepEqual(authorization.failures, []);
         }

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import Pagination from '../components/shared/Pagination';
 
 import { currentToken, getFrontendBandeja } from '../lib/api';
 import { requestAgeDisplay, shouldRefreshRequestAges } from '../lib/requestAge';
@@ -106,6 +107,7 @@ function Bandeja({currentRole}) {
     const navigate = useNavigate();
     const [filtroTienda, setFiltroTienda] = useState('todas');
     const [filtroFecha, setFiltroFecha] = useState('');
+    const [pagina, setPagina] = useState(1);
     const [solicitudes, setSolicitudes] = useState(() => {
         const guardadas = localStorage.getItem(BANDEJA_CACHE_KEY);
         const lista = guardadas ? JSON.parse(guardadas) : SOLICITUDES_BASE;
@@ -227,6 +229,9 @@ function Bandeja({currentRole}) {
         return fechaB - fechaA; // Orden descendente (B - A)
     });
 
+    const paginaActual = Math.min(pagina, Math.max(1, Math.ceil(solicitudesFiltradas.length / 50)));
+    const solicitudesPagina = solicitudesFiltradas.slice((paginaActual - 1) * 50, paginaActual * 50);
+
   // Función para asignar colores exactos a cada Badge
     const getBadgeStyle = (status) => {
     switch (status) {
@@ -262,6 +267,7 @@ function Bandeja({currentRole}) {
                         <button
                             type="button"
                             onClick={() => {
+                                setPagina(1);
                                 setFiltroFecha('');
                                 setFiltroTienda('todas');
                             }}
@@ -277,6 +283,7 @@ function Bandeja({currentRole}) {
                             value={filtroFecha}
                             onClick={(event) => event.target.showPicker && event.target.showPicker()}
                             onChange={(event) => {
+                                setPagina(1);
                                 const nuevaFecha = event.target.value;
                                 setFiltroFecha(nuevaFecha);
                                 if (
@@ -299,7 +306,7 @@ function Bandeja({currentRole}) {
                         Tienda
                         <select
                             value={filtroTienda}
-                            onChange={(event) => setFiltroTienda(event.target.value)}
+                            onChange={(event) => { setPagina(1); setFiltroTienda(event.target.value); }}
                             style={styles.filterSelect}
                         >
                             <option value="todas">Todas</option>
@@ -338,7 +345,7 @@ function Bandeja({currentRole}) {
                     <div style={styles.emptyState}>
                         No hay solicitudes para los filtros seleccionados.
                     </div>
-                ) : (solicitudesFiltradas.map((sol) => {
+                ) : (solicitudesPagina.map((sol) => {
                     const { esDevuelto, esResuelto, queueStatus } = obtenerEstadoAlerta(sol, currentRole);
                     const role = String(currentRole || '').toLowerCase().trim();
 
@@ -476,6 +483,7 @@ function Bandeja({currentRole}) {
         </div>
         </div>
 
+        <Pagination page={paginaActual} total={solicitudesFiltradas.length} onPageChange={setPagina} />
         </div>
     );
 }

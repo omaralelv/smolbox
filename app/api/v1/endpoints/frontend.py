@@ -101,6 +101,7 @@ from app.services.tax_rules import (
     determinar_tasa_iva_para_gasto,
     normalizar_texto,
 )
+from app.services.work_queue_visibility import work_queue_visibility_condition
 
 router = APIRouter()
 MEXICO_CITY_TZ = ZoneInfo(
@@ -232,9 +233,13 @@ def list_active_frontend_stores(
 def list_frontend_work_queue(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[FrontendSolicitudRead]:
     age_now = datetime.now(UTC)
-    statement = _request_detail_statement().order_by(ReimbursementRequest.created_at.desc())
+    statement = _request_detail_statement().order_by(
+        ReimbursementRequest.created_at.desc(), ReimbursementRequest.id.desc(),
+    )
     if current_user.role == UserRole.store:
         statement = statement.where(ReimbursementRequest.status.in_(STORE_MONITORING_STATUSES))
         statement = statement.where(
@@ -246,7 +251,7 @@ def list_frontend_work_queue(
                 )
             )
         )
-        requests = list(db.scalars(statement.limit(200)))
+        requests = list(db.scalars(statement.limit(limit).offset(offset)))
         return [_request_payload(request, current_user, db, age_now=age_now) for request in requests]
 
     if current_user.role == UserRole.admin:
@@ -255,7 +260,7 @@ def list_frontend_work_queue(
                 {ReimbursementRequestStatus.draft} | HISTORICAL_STATUSES
             )
         )
-        requests = list(db.scalars(statement.limit(200)))
+        requests = list(db.scalars(statement.limit(limit).offset(offset)))
         return [_request_payload(request, current_user, db, age_now=age_now) for request in requests]
 
     statuses = ROLE_QUEUE_STATUSES.get(current_user.role, set())
@@ -274,9 +279,10 @@ def list_frontend_work_queue(
             )
         )
 
+    statement = statement.where(work_queue_visibility_condition(db, current_user))
     requests = [
         request
-        for request in db.scalars(statement.limit(200))
+        for request in db.scalars(statement.limit(limit).offset(offset))
         if _request_is_visible_for_role(request, current_user, db)
     ]
     return [_request_payload(request, current_user, db, age_now=age_now) for request in requests]

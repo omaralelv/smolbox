@@ -3,7 +3,12 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
-from conftest import _expected_outside_period_message, authenticated_audit_headers, create_expense
+from conftest import (
+    _expected_outside_period_message,
+    actor_headers,
+    authenticated_audit_headers,
+    create_expense,
+)
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
@@ -1334,6 +1339,7 @@ def test_frontend_historico_lists_rejected_requests(
 
     removed = client.post(
         f"/api/v1/expenses/{expense['id']}/remove",
+        headers=actor_headers(client, admin_user_id),
         json={
             "actor_user_id": admin_user_id,
             "reason": "No corresponde al reembolso",
@@ -1456,6 +1462,7 @@ def test_frontend_detail_keeps_removed_expenses_out_of_total(
 
     removal = client.post(
         f"/api/v1/expenses/{removed_expense['id']}/remove",
+        headers=actor_headers(client, admin_user_id),
         json={
             "actor_user_id": admin_user_id,
             "reason": "No corresponde al reembolso",
@@ -1741,6 +1748,7 @@ def test_removing_partition_child_recalculates_reported_total_without_parent_dou
 
     removed = client.post(
         f"/api/v1/expenses/{child['backendId']}/remove",
+        headers=actor_headers(client, admin_user_id),
         json={
             "actor_user_id": admin_user_id,
             "reason": "Parte no reembolsable",
@@ -2152,6 +2160,7 @@ def _transition(
 
     return client.post(
         f"/api/v1/reimbursement-requests/{request_id}/transition",
+        headers=actor_headers(client, actor_user_id),
         json=payload,
     )
 

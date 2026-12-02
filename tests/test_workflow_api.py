@@ -1,6 +1,6 @@
 from uuid import uuid4
 
-from conftest import authenticated_audit_headers, create_expense
+from conftest import actor_headers, authenticated_audit_headers, create_expense
 from fastapi.testclient import TestClient
 
 
@@ -35,6 +35,7 @@ def _transition(
 ):
     return client.post(
         f"/api/v1/reimbursement-requests/{request_id}/transition",
+        headers=actor_headers(client, actor_user_id),
         json={
             "target_status": target_status,
             "actor_user_id": actor_user_id,
@@ -278,6 +279,7 @@ def test_required_expense_authorization_blocks_request(
 
     authorized_expense = client.post(
         f"/api/v1/expenses/{expense.json()['id']}/authorize",
+        headers=actor_headers(client, authorizer_user_id),
         json={"actor_user_id": authorizer_user_id, "note": "Autorizado por area"},
     )
     assert authorized_expense.status_code == 200, authorized_expense.text
@@ -428,6 +430,7 @@ def test_authorization_rejects_only_the_expense_and_request_can_continue(
 
     rejected_expense = client.post(
         f"/api/v1/expenses/{authorization_expense.json()['id']}/reject",
+        headers=actor_headers(client, authorizer_user_id),
         json={
             "actor_user_id": authorizer_user_id,
             "reason": "Producto no autorizado para reembolso",
@@ -521,6 +524,7 @@ def test_authorization_can_reject_request_when_all_expenses_are_rejected(
 
     rejected_expense = client.post(
         f"/api/v1/expenses/{expense.json()['id']}/reject",
+        headers=actor_headers(client, authorizer_user_id),
         json={
             "actor_user_id": authorizer_user_id,
             "reason": "No procede ningun producto de la solicitud",
@@ -607,6 +611,7 @@ def test_accounting_can_remove_expense_with_reason(
     ).status_code == 200
     authorized_expense = client.post(
         f"/api/v1/expenses/{second_expense['id']}/authorize",
+        headers=actor_headers(client, authorizer_user_id),
         json={"actor_user_id": authorizer_user_id, "note": "Autorizado antes de contabilidad"},
     )
     assert authorized_expense.status_code == 200, authorized_expense.text
@@ -632,6 +637,7 @@ def test_accounting_can_remove_expense_with_reason(
 
     removed = client.post(
         f"/api/v1/expenses/{second_expense['id']}/remove",
+        headers=actor_headers(client, accountant_user_id),
         json={
             "actor_user_id": accountant_user_id,
             "reason": "Factura no procede",
@@ -785,6 +791,7 @@ def test_authorizer_cannot_remove_regular_expense_during_authorization_review(
 
     removed = client.post(
         f"/api/v1/expenses/{expense['id']}/remove",
+        headers=actor_headers(client, authorizer_user_id),
         json={
             "actor_user_id": authorizer_user_id,
             "reason": "Intento de quitar gasto normal",
@@ -1132,6 +1139,7 @@ def test_later_review_returns_correction_to_accounting(
 
     returned = client.post(
         f"/api/v1/reimbursement-requests/{base_records['request_id']}/transition",
+        headers=actor_headers(client, manager_user_id),
         json={
             "target_status": "under_accounting_review",
             "actor_user_id": manager_user_id,

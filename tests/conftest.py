@@ -1,6 +1,7 @@
 import os
 from collections.abc import Generator
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI
@@ -13,6 +14,13 @@ from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.db.base import Base
 from app.db.session import get_db
+from app.services.security import create_access_token
+
+
+def actor_headers(client: TestClient, user_id: str | UUID) -> dict[str, str]:
+    settings = client.app.dependency_overrides[get_settings]()
+    token, _ = create_access_token(UUID(str(user_id)), settings)
+    return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture

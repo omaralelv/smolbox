@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import Select, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -21,6 +21,7 @@ from app.services.authorization_areas import (
 )
 from app.services.frontend_actions import available_actions_for_request
 from app.services.reimbursement_validation import summarize_reimbursement_request
+from app.services.work_queue_visibility import work_queue_visibility_condition
 
 router = APIRouter()
 
@@ -70,6 +71,8 @@ GLOBAL_QUEUE_ROLES = {
 def list_my_work_queue(
     current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+    offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[ReimbursementRequestQueueItemRead]:
     statement = (
         select(ReimbursementRequest)
@@ -80,7 +83,7 @@ def list_my_work_queue(
             selectinload(ReimbursementRequest.expenses).selectinload(Expense.cfdi_validations),
             selectinload(ReimbursementRequest.expenses).selectinload(Expense.authorization_area),
         )
-        .order_by(ReimbursementRequest.created_at.desc())
+        .order_by(ReimbursementRequest.created_at.desc(), ReimbursementRequest.id.desc())
     )
 
     if current_user.role == UserRole.admin:
@@ -89,7 +92,7 @@ def list_my_work_queue(
         )
         return [
             _build_queue_item(request, current_user)
-            for request in db.scalars(statement.limit(200))
+            for request in db.scalars(statement.limit(limit).offset(offset))
         ]
 
     statuses = ROLE_QUEUE_STATUSES.get(current_user.role, set())
@@ -98,9 +101,10 @@ def list_my_work_queue(
 
     statement = statement.where(ReimbursementRequest.status.in_(statuses))
     statement = _scope_to_assigned_stores(statement, current_user, db)
+    statement = statement.where(work_queue_visibility_condition(db, current_user))
     requests = [
         request
-        for request in db.scalars(statement.limit(200))
+        for request in db.scalars(statement.limit(limit).offset(offset))
         if _request_is_visible_for_role(request, current_user, db)
     ]
     return [_build_queue_item(request, current_user) for request in requests]

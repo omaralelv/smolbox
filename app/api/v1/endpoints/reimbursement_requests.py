@@ -23,7 +23,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.auth import ensure_session_actor, get_current_user
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models.attachment import Attachment, AttachmentType
@@ -59,6 +59,7 @@ from app.services.authorization_areas import (
     request_has_authorization_area_for_user,
     request_has_authorization_visible_to_user,
 )
+from app.services.authorization_workflow import lock_request_for_authorization
 from app.services.automation_review import build_automated_review
 from app.services.email_notifications import send_payment_registered_email
 from app.services.expense_authorization_rules import resolve_expense_authorization
@@ -424,18 +425,17 @@ def run_reimbursement_automated_review(
 def transition_request(
     request_id: UUID,
     transition_in: ReimbursementRequestTransition,
+    current_user: Annotated[User, Depends(get_current_user)],
     db: Annotated[Session, Depends(get_db)],
 ) -> ReimbursementRequest:
-    actor = db.get(User, transition_in.actor_user_id)
-    if actor is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Actor user not found")
+    actor = ensure_session_actor(current_user, transition_in.actor_user_id)
     return _transition_request_with_actor(
         request_id,
         actor=actor,
         target_status=transition_in.target_status,
         note=transition_in.note,
         action_key=transition_in.action_key,
-        authenticated=False,
+        authenticated=True,
         db=db,
     )
 
@@ -1184,17 +1184,7 @@ def _transition_request_with_actor(
     authenticated: bool,
     db: Session,
 ) -> ReimbursementRequest:
-    statement = (
-        select(ReimbursementRequest)
-        .options(
-            selectinload(ReimbursementRequest.period),
-            selectinload(ReimbursementRequest.expenses).selectinload(Expense.attachments),
-            selectinload(ReimbursementRequest.expenses).selectinload(Expense.cfdi_validations),
-            selectinload(ReimbursementRequest.expenses).selectinload(Expense.authorization_area),
-        )
-        .where(ReimbursementRequest.id == request_id)
-    )
-    reimbursement_request = db.scalars(statement).first()
+    reimbursement_request = lock_request_for_authorization(db, request_id)
     if reimbursement_request is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1212,6 +1202,22 @@ def _transition_request_with_actor(
         db.flush()
 
     summary = summarize_reimbursement_request(reimbursement_request)
+    if (
+        reimbursement_request.status == target_status
+        and target_status in {
+            ReimbursementRequestStatus.authorization_review,
+            ReimbursementRequestStatus.authorized,
+        }
+        and actor.is_active
+        and (
+            actor.role == UserRole.admin
+            or (
+                actor.role == UserRole.authorizer
+                and request_has_authorization_area_for_user(reimbursement_request, actor, db)
+            )
+        )
+    ):
+        return reimbursement_request
     if not user_can_transition_store_request(
         db,
         actor,

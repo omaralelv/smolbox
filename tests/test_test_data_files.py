@@ -4,8 +4,9 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from conftest import authenticated_audit_headers
+from conftest import actor_headers, authenticated_audit_headers
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.models.store_reimbursement_opening_cutoff import StoreReimbursementOpeningCutoff
@@ -144,14 +145,14 @@ def test_test_data_can_drive_end_user_backend_flow(
     )
     assert store.status_code == 201, store.text
     with session_factory() as session:
-        session.add(
-            StoreReimbursementOpeningCutoff(
-                store_id=UUID(store.json()["id"]),
-                starts_on=date(2026, 1, 1),
-                ends_on=date(2026, 7, 31),
-                reimbursed_amount=Decimal("0.00"),
-            )
-        )
+        cutoff = session.scalar(select(StoreReimbursementOpeningCutoff).where(
+            StoreReimbursementOpeningCutoff.store_id == UUID(store.json()["id"])))
+        if cutoff is None:
+            cutoff = StoreReimbursementOpeningCutoff(store_id=UUID(store.json()["id"]))
+            session.add(cutoff)
+        cutoff.starts_on = date(2026, 1, 1)
+        cutoff.ends_on = date(2026, 7, 31)
+        cutoff.reimbursed_amount = Decimal("0.00")
         session.commit()
 
     period = client.post(
@@ -242,6 +243,7 @@ def test_test_data_can_drive_end_user_backend_flow(
 
     premature_authorization = client.post(
         f"/api/v1/reimbursement-requests/{request_id}/transition",
+        headers=actor_headers(client, users['authorizer']['id']),
         json={
             "target_status": "authorized",
             "actor_user_id": users["authorizer"]["id"],
@@ -255,12 +257,14 @@ def test_test_data_can_drive_end_user_backend_flow(
 
     authorized_product = client.post(
         f"/api/v1/expenses/{authorization_expenses[0]['id']}/authorize",
+        headers=actor_headers(client, users['authorizer']['id']),
         json={"actor_user_id": users["authorizer"]["id"], "note": "Producto autorizado."},
     )
     assert authorized_product.status_code == 200, authorized_product.text
 
     rejected_product = client.post(
         f"/api/v1/expenses/{authorization_expenses[1]['id']}/reject",
+        headers=actor_headers(client, users['authorizer']['id']),
         json={
             "actor_user_id": users["authorizer"]["id"],
             "reason": "Producto no procede para reembolso.",
@@ -355,6 +359,7 @@ def _transition(
 ) -> dict:
     response = client.post(
         f"/api/v1/reimbursement-requests/{request_id}/transition",
+        headers=actor_headers(client, actor_user_id),
         json={
             "target_status": target_status,
             "actor_user_id": actor_user_id,

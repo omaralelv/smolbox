@@ -1,4 +1,5 @@
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -11,6 +12,18 @@ from app.models.user import User, UserRole
 from app.services.security import InvalidToken, parse_access_token, parse_cognito_token_claims
 
 bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def ensure_session_actor(current_user: User, actor_user_id: UUID) -> User:
+    if current_user.id != actor_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "ACTOR_SESSION_MISMATCH",
+                "message": "The actor must be the authenticated user.",
+            },
+        )
+    return current_user
 
 
 def get_current_user(

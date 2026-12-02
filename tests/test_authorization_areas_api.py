@@ -3,6 +3,7 @@ from decimal import Decimal
 from uuid import UUID
 
 import pytest
+from conftest import actor_headers
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -203,7 +204,8 @@ def test_authorizers_only_handle_expenses_for_their_authorization_area(
         headers=hr_headers,
     )
     assert ready_detail.status_code == 200, ready_detail.text
-    assert "approve_authorization" in ready_detail.json()["availableActions"]
+    assert ready_detail.json()["backendStatus"] == "authorized"
+    assert "approve_authorization" not in ready_detail.json()["availableActions"]
     assert ready_detail.json()["authorizationPendingCount"] == 0
     assert ready_detail.json()["readyForAuthorizationApproval"] is True
 
@@ -618,6 +620,7 @@ def _transition(
 ):
     return client.post(
         f"/api/v1/reimbursement-requests/{request_id}/transition",
+        headers=actor_headers(client, actor_user_id),
         json={
             "target_status": target_status,
             "actor_user_id": actor_user_id,
