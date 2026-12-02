@@ -84,6 +84,20 @@ OCR_UNREADABLE_DOCUMENT_MESSAGE = (
     "Por favor, carga nuevamente el archivo en formato PDF válido."
 )
 OCR_RECEIVER_MISMATCH_CODE = "OCR_RECEIVER_MISMATCH"
+UUID_TEXT_PATTERN = re.compile(
+    r"(?<![0-9A-Z])(?:"
+    r"[0-9A-F]{8}(?:[^\S\r\n]*-[^\S\r\n]*|[^\S\r\n]+)"
+    r"[0-9A-F]{4}(?:[^\S\r\n]*-[^\S\r\n]*|[^\S\r\n]+)"
+    r"[0-9A-F]{4}(?:[^\S\r\n]*-[^\S\r\n]*|[^\S\r\n]+)"
+    r"[0-9A-F]{4}(?:[^\S\r\n]*-[^\S\r\n]*|[^\S\r\n]+)"
+    r"[0-9A-F]{12}|[0-9A-F]{32})(?![0-9A-Z])",
+    flags=re.IGNORECASE,
+)
+UUID_FIELD_LABEL_PATTERN = re.compile(
+    r"\b(?:folio\s*fiscal|uuid|id\s*documento|timbre\s*fiscal(?:\s*digital)?)\b",
+    flags=re.IGNORECASE,
+)
+INTERNAL_FOLIO_LABEL_PATTERN = re.compile(r"\bfolio\b.*\binterno\b", flags=re.IGNORECASE)
 
 
 class TextractOcrError(RuntimeError):
@@ -835,38 +849,57 @@ def _cfdi_uuid_from_text(value: str | None) -> str | None:
     if not value:
         return None
 
-    normalized = re.sub(r"\s*-\s*", "-", value)
-    hyphenated_match = re.search(
-        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
-        normalized,
-    )
-    if hyphenated_match:
-        return hyphenated_match.group(0).upper()
+    normalized = value.translate(str.maketrans({
+        character: "-" for character in "\u00ad\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe63\uff0d"
+    }))
+    lines = [line.strip() for line in normalized.splitlines() if line.strip()]
+    labeled_candidates: set[str] = set()
+    for index, line in enumerate(lines):
+        if INTERNAL_FOLIO_LABEL_PATTERN.search(line):
+            continue
+        for label in UUID_FIELD_LABEL_PATTERN.finditer(line):
+            remainder = line[label.end():].lstrip(" :\t#=()[]")
+            # Only join adjacent hex-only lines directly attached to a fiscal label.
+            fragments: list[str] = []
+            for fragment in [remainder, *lines[index + 1:index + 6]]:
+                if not fragment:
+                    continue
+                match = UUID_TEXT_PATTERN.match(fragment) if not fragments else None
+                if match:
+                    labeled_candidates.add(
+                        _format_compact_uuid(re.sub(r"[^0-9a-fA-F]", "", match.group(0)))
+                    )
+                    break
+                if re.fullmatch(r"[0-9a-fA-F\s-]+", fragment) is None:
+                    break
+                fragments.append(fragment)
+                candidate = _uuid_from_text_with_separators("\n".join(fragments))
+                if candidate:
+                    labeled_candidates.add(candidate)
+                    break
+                if len(re.sub(r"[^0-9a-fA-F]", "", "".join(fragments))) >= 32:
+                    break
+    if labeled_candidates:
+        return next(iter(labeled_candidates)) if len(labeled_candidates) == 1 else None
 
-    compact_match = re.search(r"\b[0-9a-fA-F]{32}\b", normalized)
-    if compact_match:
-        return _format_compact_uuid(compact_match.group(0))
-
-    label_match = re.search(
-        r"(?:folio\s*fiscal|uuid|id\s*documento|timbre\s*fiscal)",
-        normalized,
-        flags=re.IGNORECASE,
-    )
-    if label_match:
-        nearby_text = normalized[label_match.end() : label_match.end() + 160]
-        nearby_uuid = _uuid_from_text_with_separators(nearby_text)
-        if nearby_uuid:
-            return nearby_uuid
-
-    return _uuid_from_text_with_separators(normalized)
+    candidates: set[str] = set()
+    for index, line in enumerate(lines):
+        if INTERNAL_FOLIO_LABEL_PATTERN.search(line) or (
+            index > 0 and INTERNAL_FOLIO_LABEL_PATTERN.search(lines[index - 1])
+        ):
+            continue
+        candidates.update(
+            _format_compact_uuid(re.sub(r"[^0-9a-fA-F]", "", match.group(0)))
+            for match in UUID_TEXT_PATTERN.finditer(line)
+        )
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def _uuid_from_text_with_separators(value: str) -> str | None:
-    match = re.search(r"(?<![0-9a-fA-F])((?:[0-9a-fA-F][\s-]*){32})(?![0-9a-fA-F])", value)
-    if not match:
+    if re.fullmatch(r"[0-9a-fA-F\s-]+", value) is None:
         return None
 
-    compact = re.sub(r"[^0-9a-fA-F]", "", match.group(1))
+    compact = re.sub(r"[^0-9a-fA-F]", "", value)
     if len(compact) != 32:
         return None
 
